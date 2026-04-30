@@ -32,10 +32,11 @@ class VotingSystem:
             print("2. 选民登录")
             print("3. 选民注册")
             print("4. 查看投票结果")
-            print("5. 退出系统")
+            print("5. 验证我的投票")
+            print("6. 退出系统")
             print()
             
-            choice = input("请选择操作 (1-5): ")
+            choice = input("请选择操作 (1-6): ")
             
             if choice == '1':
                 self.admin_login()
@@ -46,12 +47,48 @@ class VotingSystem:
             elif choice == '4':
                 self.view_results()
             elif choice == '5':
+                self.verify_vote_ui()
+            elif choice == '6':
                 print("\n感谢使用电子投票选举系统！")
                 self.db.close()
                 sys.exit(0)
             else:
                 print("\n无效选择，请重新输入。")
                 input("按回车键继续...")
+    
+    def verify_vote_ui(self):
+        self.print_header("验证投票")
+        
+        print("请输入您的投票哈希（投票成功后提供的64位字符串）：")
+        vote_hash = input("投票哈希: ").strip()
+        
+        if not vote_hash:
+            print("\n请输入有效的投票哈希！")
+            input("按回车键继续...")
+            return
+        
+        if len(vote_hash) != 64:
+            print("\n投票哈希格式不正确！应为64位十六进制字符串。")
+            input("按回车键继续...")
+            return
+        
+        result = self.vote_manager.verify_vote(vote_hash)
+        
+        print("\n" + "=" * 60)
+        if result['valid']:
+            print("✅ 投票验证成功！")
+            print("=" * 60)
+            print(f"\n投票哈希: {result['vote_hash']}")
+            print(f"投票对象: {result['candidate_name']}")
+            print(f"投票时间: {result['voted_at']}")
+            print("\n您的投票已被正确计入统计。")
+        else:
+            print("❌ 投票验证失败！")
+            print("=" * 60)
+            print(f"\n错误: {result['message']}")
+            print("\n请检查您输入的投票哈希是否正确。")
+        
+        input("\n按回车键继续...")
     
     def admin_login(self):
         self.print_header("管理员登录")
@@ -389,10 +426,11 @@ class VotingSystem:
             print("1. 进行投票")
             print("2. 查看投票结果")
             print("3. 查看候选人列表")
-            print("4. 退出登录")
+            print("4. 验证我的投票")
+            print("5. 退出登录")
             print()
             
-            choice = input("请选择操作 (1-4): ")
+            choice = input("请选择操作 (1-5): ")
             
             if choice == '1':
                 if not is_verified:
@@ -408,6 +446,8 @@ class VotingSystem:
             elif choice == '3':
                 self.view_candidates()
             elif choice == '4':
+                self.verify_vote_ui()
+            elif choice == '5':
                 self.current_voter = None
                 break
             else:
@@ -475,23 +515,23 @@ class VotingSystem:
             input("按回车键继续...")
             return
         
-        vote_id = self.vote_manager.cast(
+        vote_hash = self.vote_manager.cast(
             self.current_voter['id'],
             int(candidate_id),
             '127.0.0.1',
             'Console Application'
         )
         
-        if vote_id:
-            vote = self.db.cursor.execute('SELECT vote_hash FROM votes WHERE id = ?', (vote_id,)).fetchone()
+        if vote_hash:
             self.admin_log.log(self.current_voter['username'], "VOTE_CAST", 
                 f"投票给候选人: {candidate['name']} (ID: {candidate_id})")
             print("\n" + "=" * 60)
             print("投票成功！")
             print("=" * 60)
             print(f"\n您的投票凭证 (请妥善保存):")
-            print(f"投票哈希: {vote['vote_hash']}")
+            print(f"投票哈希: {vote_hash}")
             print("\n* 此哈希可用于验证您的投票是否被计入统计")
+            print("* 重要提示：此哈希是您投票的唯一凭证，请妥善保存！")
         else:
             print("\n投票失败！您可能已经投过票了。")
         
@@ -629,7 +669,7 @@ class VotingSystem:
 ------------------------------------------------------------
 领先候选人: {winner['name']}
 所属党派: {winner['party'] or '无党派'}
-获得票数: {winner['vote_count'}
+获得票数: {winner['vote_count']}
 得票率: {(winner['vote_count']/total_votes*100):.2f}%
 
 """

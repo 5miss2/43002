@@ -2,10 +2,10 @@ import os
 import tempfile
 import pytest
 import hashlib
+import hmac
 from datetime import datetime
 from unittest.mock import patch
 
-# 导入测试目标
 from models import Database, Candidate, Voter, Vote, AntiCheat, AdminLog
 from config import VOTING_CONFIG, ADMIN_CREDENTIALS
 
@@ -28,7 +28,8 @@ class TestDatabase:
         self.db.cursor.execute("SELECT name FROM sqlite_master WHERE type='table'")
         tables = [row[0] for row in self.db.cursor.fetchall()]
         
-        expected_tables = ['candidates', 'voters', 'votes', 'admin_logs', 'anti_cheat_records', 'election_settings']
+        expected_tables = ['candidates', 'voters', 'voter_vote_records', 'anonymous_votes', 
+                           'votes', 'admin_logs', 'anti_cheat_records', 'election_settings']
         for table in expected_tables:
             assert table in tables
 
@@ -106,11 +107,44 @@ class TestVoter:
         if os.path.exists(self.temp_db_path):
             os.remove(self.temp_db_path)
     
-    def test_hash_password(self):
+    def test_generate_salt(self):
+        salt1 = self.voter_manager.generate_salt()
+        salt2 = self.voter_manager.generate_salt()
+        
+        assert isinstance(salt1, str)
+        assert len(salt1) == 64
+        assert salt1 != salt2
+    
+    def test_hash_password_with_salt(self):
         password = "test123"
-        hashed = self.voter_manager.hash_password(password)
-        expected = hashlib.sha256(password.encode()).hexdigest()
-        assert hashed == expected
+        password_hash, salt = self.voter_manager.hash_password(password)
+        
+        assert isinstance(password_hash, str)
+        assert isinstance(salt, str)
+        assert len(password_hash) == 64
+        assert len(salt) == 64
+    
+    def test_hash_password_consistency(self):
+        password = "test123"
+        salt = self.voter_manager.generate_salt()
+        
+        hash1, _ = self.voter_manager.hash_password(password, salt)
+        hash2, _ = self.voter_manager.hash_password(password, salt)
+        
+        assert hash1 == hash2
+    
+    def test_verify_password_success(self):
+        password = "test123"
+        stored_hash, stored_salt = self.voter_manager.hash_password(password)
+        
+        assert self.voter_manager.verify_password(password, stored_hash, stored_salt) == True
+    
+    def test_verify_password_failure(self):
+        password = "test123"
+        wrong_password = "wrongpass"
+        stored_hash, stored_salt = self.voter_manager.hash_password(password)
+        
+        assert self.voter_manager.verify_password(wrong_password, stored_hash, stored_salt) == False
     
     def test_register_voter(self):
         voter_id = self.voter_manager.register(
@@ -123,6 +157,10 @@ class TestVoter:
         )
         assert voter_id is not None
         assert voter_id > 0
+        
+        voter = self.voter_manager.get_by_id(voter_id)
+        assert voter['password_salt'] is not None
+        assert len(voter['password_salt']) == 64
     
     def test_register_duplicate_username(self):
         self.voter_manager.register("testuser", "pass1", "用户1")
@@ -135,9 +173,13 @@ class TestVoter:
         assert voter is not None
         assert voter['username'] == "testuser"
     
-    def test_login_failure(self):
+    def test_login_failure_wrong_password(self):
         self.voter_manager.register("testuser", "correctpass", "测试用户")
         voter = self.voter_manager.login("testuser", "wrongpass")
+        assert voter is None
+    
+    def test_login_failure_nonexistent_user(self):
+        voter = self.voter_manager.login("nonexistent", "anypass")
         assert voter is None
     
     def test_verify_voter(self):
@@ -149,7 +191,23 @@ class TestVoter:
         voter_verified = self.voter_manager.get_by_id(voter_id)
         assert voter_verified['is_verified'] == 1
     
-    def test_has_voted(self):
+    def test_has_voted_initial_false(self):
+        voter_id = self.voter_manager.register("testuser", "testpass", "测试用户")
+        assert self.voter_manager.has_voted(voter_id) == False
+    
+    def test_get_or_create_vote_record(self):
+        voter_id = self.voter_manager.register("testuser", "testpass", "测试用户")
+        
+        record = self.voter_manager.get_or_create_vote_record(voter_id)
+        assert record is not None
+        assert record['voter_id'] == voter_id
+        assert record['has_voted'] == 0
+        assert record['vote_token'] is not None
+        
+        record2 = self.voter_manager.get_or_create_vote_record(voter_id)
+        assert record['id'] == record2['id']
+    
+    def test_has_voted_after_voting(self):
         voter_id = self.voter_manager.register("testuser", "testpass", "测试用户")
         candidate_id = self.candidate_manager.add("候选人", "党派")
         
@@ -176,21 +234,43 @@ class TestVote:
         if os.path.exists(self.temp_db_path):
             os.remove(self.temp_db_path)
     
+    def test_generate_anonymous_token(self):
+        token1 = self.vote_manager.generate_anonymous_token()
+        token2 = self.vote_manager.generate_anonymous_token()
+        
+        assert isinstance(token1, str)
+        assert len(token1) == 64
+        assert token1 != token2
+    
     def test_generate_vote_hash(self):
+        anonymous_token = self.vote_manager.generate_anonymous_token()
         timestamp = datetime.now().isoformat()
-        hash1 = self.vote_manager.generate_vote_hash(1, 1, timestamp)
-        hash2 = self.vote_manager.generate_vote_hash(1, 1, timestamp)
+        
+        hash1 = self.vote_manager.generate_vote_hash(anonymous_token, 1, timestamp)
+        hash2 = self.vote_manager.generate_vote_hash(anonymous_token, 1, timestamp)
         
         assert isinstance(hash1, str)
         assert len(hash1) == 64
+        assert hash1 != hash2
     
-    def test_cast_vote(self):
+    def test_cast_vote_success(self):
         voter_id = self.voter_manager.register("voter", "pass", "选民")
         candidate_id = self.candidate_manager.add("候选人", "党派")
         
-        vote_id = self.vote_manager.cast(voter_id, candidate_id, "127.0.0.1", "Test")
-        assert vote_id is not None
-        assert vote_id > 0
+        vote_hash = self.vote_manager.cast(voter_id, candidate_id, "127.0.0.1", "Test")
+        assert vote_hash is not None
+        assert isinstance(vote_hash, str)
+        assert len(vote_hash) == 64
+    
+    def test_cast_vote_duplicate_prevented(self):
+        voter_id = self.voter_manager.register("voter", "pass", "选民")
+        candidate_id = self.candidate_manager.add("候选人", "党派")
+        
+        vote_hash1 = self.vote_manager.cast(voter_id, candidate_id, "127.0.0.1", "Test")
+        assert vote_hash1 is not None
+        
+        vote_hash2 = self.vote_manager.cast(voter_id, candidate_id, "127.0.0.1", "Test")
+        assert vote_hash2 is None
     
     def test_get_results(self):
         candidate1_id = self.candidate_manager.add("张三", "民主党")
@@ -219,6 +299,42 @@ class TestVote:
         self.vote_manager.cast(voter_id, candidate_id, "127.0.0.1", "Test")
         
         assert self.vote_manager.get_total_votes() == 1
+    
+    def test_verify_vote_success(self):
+        voter_id = self.voter_manager.register("voter", "pass", "选民")
+        candidate_id = self.candidate_manager.add("候选人", "党派")
+        
+        vote_hash = self.vote_manager.cast(voter_id, candidate_id, "127.0.0.1", "Test")
+        assert vote_hash is not None
+        
+        result = self.vote_manager.verify_vote(vote_hash)
+        assert result['valid'] == True
+        assert result['vote_hash'] == vote_hash
+        assert result['candidate_name'] == "候选人"
+    
+    def test_verify_vote_failure(self):
+        invalid_hash = "a" * 64
+        result = self.vote_manager.verify_vote(invalid_hash)
+        assert result['valid'] == False
+        assert '未找到该投票记录' in result['message']
+    
+    def test_anonymous_voting_separation(self):
+        voter_id = self.voter_manager.register("voter", "pass", "选民")
+        candidate_id = self.candidate_manager.add("候选人", "党派")
+        
+        vote_hash = self.vote_manager.cast(voter_id, candidate_id, "127.0.0.1", "Test")
+        
+        self.db.cursor.execute('SELECT * FROM voter_vote_records WHERE voter_id = ?', (voter_id,))
+        vote_record = self.db.cursor.fetchone()
+        assert vote_record is not None
+        assert vote_record['has_voted'] == 1
+        
+        self.db.cursor.execute('SELECT * FROM anonymous_votes WHERE vote_hash = ?', (vote_hash,))
+        anonymous_vote = self.db.cursor.fetchone()
+        assert anonymous_vote is not None
+        assert anonymous_vote['candidate_id'] == candidate_id
+        
+        assert 'voter_id' not in anonymous_vote.keys() or anonymous_vote.get('voter_id') is None
 
 
 class TestAntiCheat:

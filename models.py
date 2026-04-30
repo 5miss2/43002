@@ -1,7 +1,12 @@
 import sqlite3
 import hashlib
+import secrets
+import hmac
 from datetime import datetime
 from config import DATABASE_PATH
+
+PBKDF2_ITERATIONS = 100000
+SALT_LENGTH = 32
 
 class Database:
     def __init__(self):
@@ -32,6 +37,7 @@ class Database:
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 username TEXT UNIQUE NOT NULL,
                 password_hash TEXT NOT NULL,
+                password_salt TEXT NOT NULL,
                 full_name TEXT NOT NULL,
                 id_number TEXT UNIQUE,
                 email TEXT,
@@ -40,6 +46,31 @@ class Database:
                 verification_code TEXT,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                 last_login TIMESTAMP
+            )
+        ''')
+        
+        self.cursor.execute('''
+            CREATE TABLE IF NOT EXISTS voter_vote_records (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                voter_id INTEGER UNIQUE NOT NULL,
+                has_voted BOOLEAN DEFAULT 0,
+                vote_token TEXT UNIQUE,
+                voted_at TIMESTAMP,
+                ip_address TEXT,
+                user_agent TEXT,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY (voter_id) REFERENCES voters (id)
+            )
+        ''')
+        
+        self.cursor.execute('''
+            CREATE TABLE IF NOT EXISTS anonymous_votes (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                candidate_id INTEGER NOT NULL,
+                vote_hash TEXT UNIQUE NOT NULL,
+                anonymous_token TEXT UNIQUE NOT NULL,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY (candidate_id) REFERENCES candidates (id)
             )
         ''')
         
@@ -154,36 +185,52 @@ class Voter:
     def __init__(self, db):
         self.db = db
     
-    def hash_password(self, password):
-        return hashlib.sha256(password.encode()).hexdigest()
+    def generate_salt(self):
+        return secrets.token_hex(SALT_LENGTH)
+    
+    def hash_password(self, password, salt=None):
+        if salt is None:
+            salt = self.generate_salt()
+        
+        password_hash = hashlib.pbkdf2_hmac(
+            'sha256',
+            password.encode('utf-8'),
+            salt.encode('utf-8'),
+            PBKDF2_ITERATIONS
+        )
+        return password_hash.hex(), salt
+    
+    def verify_password(self, password, stored_hash, stored_salt):
+        computed_hash, _ = self.hash_password(password, stored_salt)
+        return hmac.compare_digest(computed_hash, stored_hash)
     
     def register(self, username, password, full_name, id_number=None, email=None, phone=None):
-        password_hash = self.hash_password(password)
+        password_hash, password_salt = self.hash_password(password)
         
         try:
             self.db.cursor.execute('''
-                INSERT INTO voters (username, password_hash, full_name, id_number, email, phone)
-                VALUES (?, ?, ?, ?, ?, ?)
-            ''', (username, password_hash, full_name, id_number, email, phone))
+                INSERT INTO voters (username, password_hash, password_salt, full_name, id_number, email, phone)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+            ''', (username, password_hash, password_salt, full_name, id_number, email, phone))
             self.db.connection.commit()
             return self.db.cursor.lastrowid
         except sqlite3.IntegrityError:
             return None
     
     def login(self, username, password):
-        password_hash = self.hash_password(password)
         self.db.cursor.execute('''
-            SELECT * FROM voters WHERE username = ? AND password_hash = ?
-        ''', (username, password_hash))
+            SELECT * FROM voters WHERE username = ?
+        ''', (username,))
         voter = self.db.cursor.fetchone()
         
-        if voter:
+        if voter and self.verify_password(password, voter['password_hash'], voter['password_salt']):
             self.db.cursor.execute('''
                 UPDATE voters SET last_login = CURRENT_TIMESTAMP WHERE id = ?
             ''', (voter['id'],))
             self.db.connection.commit()
+            return voter
         
-        return voter
+        return None
     
     def get_by_id(self, voter_id):
         self.db.cursor.execute('SELECT * FROM voters WHERE id = ?', (voter_id,))
@@ -197,52 +244,119 @@ class Voter:
     
     def has_voted(self, voter_id):
         self.db.cursor.execute('''
-            SELECT COUNT(*) FROM votes WHERE voter_id = ?
+            SELECT has_voted FROM voter_vote_records WHERE voter_id = ?
         ''', (voter_id,))
-        return self.db.cursor.fetchone()[0] > 0
+        result = self.db.cursor.fetchone()
+        return result is not None and result['has_voted'] == 1
+    
+    def get_or_create_vote_record(self, voter_id):
+        self.db.cursor.execute('''
+            SELECT * FROM voter_vote_records WHERE voter_id = ?
+        ''', (voter_id,))
+        record = self.db.cursor.fetchone()
+        
+        if record is None:
+            vote_token = secrets.token_hex(32)
+            self.db.cursor.execute('''
+                INSERT INTO voter_vote_records (voter_id, has_voted, vote_token)
+                VALUES (?, 0, ?)
+            ''', (voter_id, vote_token))
+            self.db.connection.commit()
+            
+            self.db.cursor.execute('''
+                SELECT * FROM voter_vote_records WHERE voter_id = ?
+            ''', (voter_id,))
+            record = self.db.cursor.fetchone()
+        
+        return record
 
 class Vote:
     def __init__(self, db):
         self.db = db
     
-    def generate_vote_hash(self, voter_id, candidate_id, timestamp):
-        data = f"{voter_id}-{candidate_id}-{timestamp}-{datetime.now().microsecond}"
+    def generate_anonymous_token(self):
+        return secrets.token_hex(32)
+    
+    def generate_vote_hash(self, anonymous_token, candidate_id, timestamp):
+        random_nonce = secrets.token_hex(16)
+        data = f"{anonymous_token}-{candidate_id}-{timestamp}-{random_nonce}"
         return hashlib.sha256(data.encode()).hexdigest()
     
     def cast(self, voter_id, candidate_id, ip_address=None, user_agent=None):
+        from models import Voter
+        voter_manager = Voter(self.db)
+        
+        vote_record = voter_manager.get_or_create_vote_record(voter_id)
+        
+        if vote_record['has_voted']:
+            return None
+        
         timestamp = datetime.now().isoformat()
-        vote_hash = self.generate_vote_hash(voter_id, candidate_id, timestamp)
+        anonymous_token = self.generate_anonymous_token()
+        vote_hash = self.generate_vote_hash(anonymous_token, candidate_id, timestamp)
         
         try:
             self.db.cursor.execute('''
-                INSERT INTO votes (voter_id, candidate_id, vote_hash, ip_address, user_agent)
-                VALUES (?, ?, ?, ?, ?)
-            ''', (voter_id, candidate_id, vote_hash, ip_address, user_agent))
+                INSERT INTO anonymous_votes (candidate_id, vote_hash, anonymous_token)
+                VALUES (?, ?, ?)
+            ''', (candidate_id, vote_hash, anonymous_token))
+            
+            self.db.cursor.execute('''
+                UPDATE voter_vote_records 
+                SET has_voted = 1, voted_at = CURRENT_TIMESTAMP, ip_address = ?, user_agent = ?
+                WHERE voter_id = ?
+            ''', (ip_address, user_agent, voter_id))
+            
             self.db.connection.commit()
-            return self.db.cursor.lastrowid
+            
+            return vote_hash
+            
         except sqlite3.IntegrityError:
+            self.db.connection.rollback()
             return None
     
     def get_results(self):
         self.db.cursor.execute('''
-            SELECT c.id, c.name, c.party, COUNT(v.id) as vote_count
+            SELECT c.id, c.name, c.party, COUNT(av.id) as vote_count
             FROM candidates c
-            LEFT JOIN votes v ON c.id = v.candidate_id
+            LEFT JOIN anonymous_votes av ON c.id = av.candidate_id
             GROUP BY c.id, c.name, c.party
             ORDER BY vote_count DESC
         ''')
         return self.db.cursor.fetchall()
     
     def get_total_votes(self):
-        self.db.cursor.execute('SELECT COUNT(*) FROM votes')
+        self.db.cursor.execute('SELECT COUNT(*) FROM anonymous_votes')
         return self.db.cursor.fetchone()[0]
+    
+    def verify_vote(self, vote_hash):
+        self.db.cursor.execute('''
+            SELECT av.vote_hash, av.created_at, c.name as candidate_name
+            FROM anonymous_votes av
+            JOIN candidates c ON av.candidate_id = c.id
+            WHERE av.vote_hash = ?
+        ''', (vote_hash,))
+        result = self.db.cursor.fetchone()
+        
+        if result:
+            return {
+                'valid': True,
+                'vote_hash': result['vote_hash'],
+                'candidate_name': result['candidate_name'],
+                'voted_at': result['created_at']
+            }
+        else:
+            return {
+                'valid': False,
+                'message': '未找到该投票记录，请检查哈希是否正确'
+            }
     
     def get_vote_by_hash(self, vote_hash):
         self.db.cursor.execute('''
-            SELECT v.*, c.name as candidate_name
-            FROM votes v
-            JOIN candidates c ON v.candidate_id = c.id
-            WHERE v.vote_hash = ?
+            SELECT av.*, c.name as candidate_name
+            FROM anonymous_votes av
+            JOIN candidates c ON av.candidate_id = c.id
+            WHERE av.vote_hash = ?
         ''', (vote_hash,))
         return self.db.cursor.fetchone()
 
@@ -266,9 +380,10 @@ class AntiCheat:
     
     def check_rate_limit(self, ip_address, window_seconds=60, max_votes=3):
         self.db.cursor.execute('''
-            SELECT COUNT(*) FROM votes
+            SELECT COUNT(*) FROM voter_vote_records
             WHERE ip_address = ?
-            AND created_at >= datetime('now', '-' || ? || ' seconds')
+            AND has_voted = 1
+            AND voted_at >= datetime('now', '-' || ? || ' seconds')
         ''', (ip_address, window_seconds))
         vote_count = self.db.cursor.fetchone()[0]
         return vote_count >= max_votes
