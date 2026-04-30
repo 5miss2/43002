@@ -1,0 +1,13 @@
+# 电子投票选举系统依赖
+# 本项目主要使用Python标准库，无需额外安装第三方包
+
+# 可选依赖（如需扩展功能）
+# sqlite3 - Python标准库，无需安装
+# hashlib - Python标准库，无需安装
+# datetime - Python标准库，无需安装
+# getpass - Python标准库，无需安装
+# sys - Python标准库，无需安装
+# os - Python标准库，无需安装
+
+# 开发依赖（用于测试）
+pytest>=7.0.0
